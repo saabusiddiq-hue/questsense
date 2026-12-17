@@ -1,0 +1,210 @@
+<!DOCTYPE html><html lang="en"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1"><title>QuestSense</title>
+<link rel="manifest" href="manifest.json">
+<style>
+body{margin:0;background:#07131a;color:#d8f6ff;font:18px system-ui,sans-serif;text-align:center;padding:16px}
+button{font:inherit;padding:14px 26px;margin:6px;border:2px solid #4fe3ff;border-radius:8px;background:#0d2a36;color:#d8f6ff}
+button:disabled{opacity:.4}
+canvas{max-width:100%;border:1px solid #1d5566}
+</style></head><body>
+<h1>QuestSense</h1>
+<p id="msg">Press Start camera.</p>
+<button id="cam">Start camera</button><button id="xr" disabled>Enter headset view</button>
+<p><label><input type="checkbox" id="o_speak" checked> Speak</label> <label><input type="checkbox" id="o_face" checked> Faces</label> <label><input type="checkbox" id="o_bump" checked> Bump</label> <label><input type="checkbox" id="o_point" checked> Point</label> <label><input type="checkbox" id="o_hand" checked> Hand</label> </p>
+<p><canvas id="view" width="640" height="480"></canvas></p>
+<video id="v" playsinline muted style="position:absolute;width:1px;height:1px;opacity:0"></video>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/coco-ssd@2.2.3/dist/coco-ssd.min.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@tensorflow-models/blazeface@0.1.0/dist/blazeface.min.js"></script>
+<script type="module">
+import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
+const $=id=>document.getElementById(id), v=$('v'), flat=$('view'), msg=$('msg');
+const SURE=0.55, MAYBE=0.3;          // below SURE shows "?"
+let model, faceModel, found=[], faces=[], picked=null, held=null, near=null;
+const on=k=>$('o_'+k).checked;
+let last='', lastT=0;
+function say(t){
+  const now=Date.now(); if(!on('speak')||(t===last&&now-lastT<4000)||now-lastT<1500)return;
+  last=t; lastT=now;
+  if(window.speechSynthesis) speechSynthesis.speak(new SpeechSynthesisUtterance(t==='?'?'unknown item':t));
+}
+// smallest box holding a video pixel
+const at=(x,y)=>found.filter(o=>{const[a,b,w,h]=o.bbox;return x>=a&&x<=a+w&&y>=b&&y<=b+h})
+  .sort((p,q)=>p.bbox[2]*p.bbox[3]-q.bbox[2]*q.bbox[3])[0]||null;
+flat.onclick=e=>{const r=flat.getBoundingClientRect();
+  picked=at((e.clientX-r.left)/r.width*v.videoWidth,(e.clientY-r.top)/r.height*v.videoHeight);
+  if(picked)say(nameOf(picked));};
+
+$('cam').onclick=async()=>{
+  try{
+    $('cam').disabled=true; msg.textContent='Allow the camera...';
+    let s=await navigator.mediaDevices.getUserMedia({video:true});
+    s.getTracks().forEach(t=>t.stop()); // some phones can't open two cameras at once
+    try{ s=await navigator.mediaDevices.getUserMedia({video:{facingMode:{exact:'environment'},width:1280,height:960}}); }
+    catch(e){ s=await navigator.mediaDevices.getUserMedia({video:true}); }
+    v.srcObject=s; await v.play();
+    msg.textContent='Loading the AI model...';
+    model=await cocoSsd.load({base:'lite_mobilenet_v2'});
+    try{faceModel=await blazeface.load();}catch(e){$('o_face').checked=false;}
+    msg.textContent='Detecting. Camera: '+s.getVideoTracks()[0].label;
+    detect(); setInterval(drawFlat,100);
+    if(navigator.xr && await navigator.xr.isSessionSupported('immersive-ar')) $('xr').disabled=false;
+  }catch(e){ msg.textContent='Error: '+e.message; $('cam').disabled=false; }
+};
+
+// setTimeout keeps running inside the headset view
+async function detect(){
+  try{ found=await model.detect(v,20,MAYBE); }catch(e){ msg.textContent='Detection error: '+e.message; }
+  try{ faces=on('face')&&faceModel?await faceModel.estimateFaces(v,false):[]; }catch(e){faces=[];}
+  setTimeout(detect,120);
+}
+const nameOf=o=>o.score>=SURE?o.class:'?';
+
+function drawBoxes(c,x,y,w,h){
+  const sx=w/v.videoWidth, sy=h/v.videoHeight;
+  c.lineWidth=3; c.font='bold 24px system-ui';
+  for(const o of found){
+    const [bx,by,bw,bh]=o.bbox, X=x+bx*sx, Y=y+by*sy, col=o.score>=SURE?'#4fe3ff':'#ffd24f';
+    const W=bw*sx, H=bh*sy, k=Math.min(W,H)*.25;
+    c.save(); c.strokeStyle=c.fillStyle=col; c.shadowColor=col; c.shadowBlur=8;
+    c.beginPath(); // glowing corner brackets
+    for(const [px,py,dx,dy] of [[X,Y,1,1],[X+W,Y,-1,1],[X,Y+H,1,-1],[X+W,Y+H,-1,-1]]){
+      c.moveTo(px+dx*k,py); c.lineTo(px,py); c.lineTo(px,py+dy*k);}
+    // leader line to the label, kept inside the view
+    const lx=Math.min(X+W+30,c.canvas.width-190), ly=Math.max(Y-30,30);
+    c.moveTo(X+W,Y); c.lineTo(lx,ly); c.lineTo(lx+150,ly); c.stroke();
+    c.fillText(nameOf(o),lx+4,ly-8);
+    if(o.dist){c.font='18px system-ui'; c.fillText(o.dist.toFixed(1)+' m',lx+4,ly+22);}
+    c.restore();
+  }
+  c.strokeStyle=c.fillStyle='#8dff9a';
+  for(const f of faces){const[a,b]=f.topLeft,[d,e]=f.bottomRight;
+    c.strokeRect(x+a*sx,y+b*sy,(d-a)*sx,(e-b)*sy); c.fillText('face',x+a*sx,y+b*sy-6);}
+}
+// corner rings and heading strip
+function drawHud(c,t,head){
+  c.save(); c.shadowBlur=8; c.lineWidth=3;
+  [[210,160],[1070,160],[210,800],[1070,800]].forEach(([x,y],i)=>{
+    const spin=t/1500*(i%2?-1:1);
+    for(const [r,len,col] of [[56,4.2,'#4fe3ff'],[42,2.4,'#ffb347'],[26,5,'#4fe3ff']]){
+      c.strokeStyle=c.shadowColor=col; c.beginPath(); c.arc(x,y,r,spin*r/30,spin*r/30+len); c.stroke();}
+  });
+  c.strokeStyle=c.fillStyle=c.shadowColor='#4fe3ff'; c.font='18px system-ui'; c.textAlign='center';
+  for(let a=Math.ceil((head-45)/15)*15;a<=head+45;a+=15){
+    const x=640+(a-head)*5; c.fillRect(x,150,2,12); c.fillText((a%360+360)%360,x,185);}
+  c.fillText('\u25BC',640,142);
+  c.restore();
+}
+function drawList(c,x,y){
+  const n={}; found.forEach(o=>n[nameOf(o)]=(n[nameOf(o)]||0)+1);
+  const rows=Object.entries(n);
+  c.save(); c.shadowColor='#000'; c.shadowBlur=6; // no background, shadow keeps text readable
+  c.fillStyle='#d8f6ff'; c.font='bold 22px system-ui'; c.fillText('In front of you',x+12,y+30);
+  c.font='22px system-ui';
+  (rows.length?rows:[['nothing yet',1]]).forEach(([k,q],i)=>c.fillText(k+(q>1?' x'+q:''),x+12,y+62+30*i));
+  const extra=[picked&&'Pointed: '+nameOf(picked), held&&'Holding: '+nameOf(held),
+    near&&'CLOSE: '+near.name+' '+near.d.toFixed(1)+' m'].filter(Boolean);
+  extra.forEach((t,i)=>{const Y=y+100+30*(rows.length+i);
+    c.fillStyle=t[0]==='C'?'#ff6b5e':'#fff'; c.fillText(t,x+12,Y);});
+  c.restore();
+}
+function drawFlat(){
+  if(!v.videoWidth)return;
+  flat.height=flat.width*v.videoHeight/v.videoWidth;
+  const c=flat.getContext('2d');
+  c.drawImage(v,0,0,flat.width,flat.height);
+  drawBoxes(c,0,0,flat.width,flat.height); drawList(c,8,8);
+}
+
+$('xr').onclick=async()=>{
+  const renderer=new THREE.WebGLRenderer({alpha:true,antialias:true});
+  renderer.xr.enabled=true; renderer.xr.setReferenceSpaceType('local');
+  const session=await navigator.xr.requestSession('immersive-ar',{optionalFeatures:['hit-test','hand-tracking']});
+  await renderer.xr.setSession(session);
+  const scene=new THREE.Scene(), camera=new THREE.PerspectiveCamera();
+  const hud=document.createElement('canvas'); hud.width=1280; hud.height=960;
+  const c=hud.getContext('2d'), tex=new THREE.CanvasTexture(hud);
+  tex.colorSpace=THREE.SRGBColorSpace;
+  // 1.5 m ahead. Size assumes a camera view about 73 degrees wide: tune with the right stick.
+  const D=1.5, W=2*D*Math.tan(73*Math.PI/360);
+  const panel=new THREE.Mesh(new THREE.PlaneGeometry(W,W*.75),
+    new THREE.MeshBasicMaterial({map:tex,transparent:true,depthTest:false}));
+  const head=new THREE.Group(); panel.position.z=-D; head.add(panel); scene.add(head);
+  let scale=1, lift=0, drawn=0;
+  const ray=new THREE.Raycaster(), V=()=>new THREE.Vector3();
+  const line=new THREE.Line(new THREE.BufferGeometry().setFromPoints([V(),new THREE.Vector3(0,0,-2)]),
+    new THREE.LineBasicMaterial({color:0x4fe3ff}));
+  line.matrixAutoUpdate=false; line.visible=false; scene.add(line);
+  // what box does a world ray cross on the panel?
+  const onPanel=(o,d)=>{ray.set(o,d); const h=ray.intersectObject(panel)[0];
+    return h?at(h.uv.x*v.videoWidth,(1-h.uv.y)*v.videoHeight):null;};
+  // bump: rays ahead, lower, left and right
+  const hits=[];
+  if(session.requestHitTestSource){
+    const space=await session.requestReferenceSpace('viewer');
+    for(const [x,y] of [[0,0],[0,-.6],[-.35,-.2],[.35,-.2]])
+      try{hits.push(await session.requestHitTestSource({space,offsetRay:new XRRay({x:0,y:0,z:0},{x,y,z:-1})}));}catch(e){}
+  }
+  if(!hits.length) msg.textContent='Bump warning not available here.';
+  renderer.setAnimationLoop((t,frame)=>{
+    for(const s of session.inputSources){
+      const a=s.gamepad&&s.gamepad.axes;
+      if(s.handedness==='right'&&a){
+        if(Math.abs(a[2])>.5) scale+=a[2]*.005;
+        if(Math.abs(a[3])>.5) lift-=a[3]*.004;
+      }
+    }
+    // take the head pose straight from this frame so the HUD stays in front
+    const vp=frame&&frame.getViewerPose(renderer.xr.getReferenceSpace());
+    if(vp){head.position.copy(vp.transform.position); head.quaternion.copy(vp.transform.orientation);}
+    panel.scale.setScalar(scale); panel.position.y=lift;
+    scene.updateMatrixWorld(true);
+    const ref=renderer.xr.getReferenceSpace(), eye=head.position;
+    let pointer=null, hand=null; line.visible=false; held=null;
+    for(const s of session.inputSources){
+      if(s.hand){
+        const a=s.hand.get('thumb-tip'), b=s.hand.get('index-finger-tip');
+        const p=a&&frame.getJointPose(a,ref), q=b&&frame.getJointPose(b,ref);
+        if(p&&q){const A=V().copy(p.transform.position), B=V().copy(q.transform.position);
+          if(A.distanceTo(B)<.09) hand=A.add(B).multiplyScalar(.5);}
+      } else if(s.handedness==='right'){
+        const p=frame.getPose(s.targetRaySpace,ref);
+        if(p) pointer=new THREE.Matrix4().fromArray(p.transform.matrix);
+      }
+    }
+    if(on('hand')&&hand){const o=onPanel(eye,hand.clone().sub(eye).normalize());
+      if(o&&o.class!=='person'){held=o; say(nameOf(o));}}
+    picked=null;
+    if(on('point')){
+      // controller if present, else head pointing
+      const m=pointer||head.matrixWorld;
+      if(pointer){line.matrix.copy(pointer); line.matrixWorldNeedsUpdate=true; line.visible=true;}
+      picked=onPanel(V().setFromMatrixPosition(m),new THREE.Vector3(0,0,-1).transformDirection(m));
+      if(picked)say(nameOf(picked));
+    }
+    near=null;
+    if(frame) for(const h of hits){
+      const r=frame.getHitTestResults(h)[0], p=r&&r.getPose(ref); if(!p)continue;
+      const P=V().copy(p.transform.position), d=P.distanceTo(eye);
+      const floor=p.transform.matrix[5]>.8 && P.y-eye.y<-.9;
+      if(floor)continue;
+      const o=onPanel(eye,P.clone().sub(eye).normalize());
+      if(o)o.dist=d;
+      if(on('bump')&&d<1&&(!near||d<near.d)){
+        near={d,name:o?nameOf(o):'?'};
+      }
+    }
+    if(near)say('Careful, '+(near.name==='?'?'obstacle':near.name));
+    if(t-drawn>60){ drawn=t; // redraw about 16 times a second
+      const f=new THREE.Vector3(0,0,-1).applyQuaternion(head.quaternion);
+      c.clearRect(0,0,1280,960);
+      drawHud(c,t,Math.atan2(f.x,-f.z)*180/Math.PI);
+      if(v.videoWidth) drawBoxes(c,0,0,1280,960);
+      drawList(c,250,290);
+      tex.needsUpdate=true;
+    }
+    renderer.render(scene,camera);
+  });
+  session.addEventListener('end',()=>{renderer.setAnimationLoop(null);renderer.dispose();});
+};
+</script></body></html>
