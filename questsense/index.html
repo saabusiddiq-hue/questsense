@@ -11,6 +11,7 @@ canvas{max-width:100%;border:1px solid #1d5566}
 <p id="msg">Press Start camera.</p>
 <button id="cam">Start camera</button><button id="xr" disabled>Enter headset view</button>
 <p><label><input type="checkbox" id="o_speak" checked> Speak</label> <label><input type="checkbox" id="o_face" checked> Faces</label> <label><input type="checkbox" id="o_bump" checked> Bump</label> <label><input type="checkbox" id="o_point" checked> Point</label> <label><input type="checkbox" id="o_hand" checked> Hand</label> </p>
+<p><input id="key" type="password" placeholder="Gemini API key" style="font:inherit;padding:8px;max-width:90%"><br><small>Point or tap, then the picture goes to Google. No work drawings or people.</small></p>
 <p><canvas id="view" width="640" height="480"></canvas></p>
 <video id="v" playsinline muted style="position:absolute;width:1px;height:1px;opacity:0"></video>
 <script src="https://cdn.jsdelivr.net/npm/@tensorflow/tfjs@4.22.0/dist/tf.min.js"></script>
@@ -19,7 +20,7 @@ canvas{max-width:100%;border:1px solid #1d5566}
 <script type="module">
 import * as THREE from 'https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js';
 const $=id=>document.getElementById(id), v=$('v'), flat=$('view'), msg=$('msg');
-const SURE=0.55, MAYBE=0.3;          // below SURE shows "?"
+const SURE=0.7, MAYBE=0.3;          // below SURE shows "?"
 let model, faceModel, found=[], faces=[], picked=null, held=null, near=null;
 const on=k=>$('o_'+k).checked;
 let last='', lastT=0;
@@ -31,9 +32,37 @@ function say(t){
 // smallest box holding a video pixel
 const at=(x,y)=>found.filter(o=>{const[a,b,w,h]=o.bbox;return x>=a&&x<=a+w&&y>=b&&y<=b+h})
   .sort((p,q)=>p.bbox[2]*p.bbox[3]-q.bbox[2]*q.bbox[3])[0]||null;
+try{$('key').value=localStorage.getItem('gkey')||'';}catch(e){}
+$('key').onchange=()=>{try{localStorage.setItem('gkey',$('key').value.trim());}catch(e){}};
+let ai='', busy=false, aim=null;
+// thinking AI: send only the picture around one item
+async function ask(px,py){
+  const key=$('key').value.trim();
+  if(!key){ai='AI: add your key first'; return;}
+  if(busy||!v.videoWidth)return;
+  const o=at(px,py), side=v.videoWidth*.35;
+  let [x,y,w,h]=o?o.bbox:[px-side/2,py-side/2,side,side];
+  x=Math.max(0,x); y=Math.max(0,y); w=Math.min(w,v.videoWidth-x); h=Math.min(h,v.videoHeight-y);
+  const k=Math.min(1,512/Math.max(w,h)), cut=document.createElement('canvas');
+  cut.width=Math.max(1,w*k); cut.height=Math.max(1,h*k);
+  cut.getContext('2d').drawImage(v,x,y,w,h,0,0,cut.width,cut.height);
+  busy=true; ai='AI: thinking...';
+  try{
+    const r=await fetch('https://generativelanguage.googleapis.com/v1beta/models/gemini-3.5-flash-lite:generateContent',{
+      method:'POST', headers:{'Content-Type':'application/json','x-goog-api-key':key},
+      body:JSON.stringify({contents:[{parts:[
+        {inline_data:{mime_type:'image/jpeg',data:cut.toDataURL('image/jpeg',.8).split(',')[1]}},
+        {text:'Name the main object in the centre in at most 5 words. If you are not sure, reply only with ?'}]}]})});
+    const j=await r.json();
+    if(!r.ok) throw new Error(r.status===429?'free limit reached':j.error?.message||r.status);
+    const t=(j.candidates?.[0]?.content?.parts?.map(p=>p.text||'').join('')||'?').trim();
+    ai='AI: '+t.slice(0,60); last=''; lastT=0; say(t);
+  }catch(e){ai='AI error: '+e.message.slice(0,60);}
+  msg.textContent=ai; busy=false;
+}
 flat.onclick=e=>{const r=flat.getBoundingClientRect();
-  picked=at((e.clientX-r.left)/r.width*v.videoWidth,(e.clientY-r.top)/r.height*v.videoHeight);
-  if(picked)say(nameOf(picked));};
+  const px=(e.clientX-r.left)/r.width*v.videoWidth, py=(e.clientY-r.top)/r.height*v.videoHeight;
+  picked=at(px,py); ask(px,py);};
 
 $('cam').onclick=async()=>{
   try{
@@ -102,7 +131,7 @@ function drawList(c,x,y){
   c.fillStyle='#d8f6ff'; c.font='bold 22px system-ui'; c.fillText('In front of you',x+12,y+30);
   c.font='22px system-ui';
   (rows.length?rows:[['nothing yet',1]]).forEach(([k,q],i)=>c.fillText(k+(q>1?' x'+q:''),x+12,y+62+30*i));
-  const extra=[picked&&'Pointed: '+nameOf(picked), held&&'Holding: '+nameOf(held),
+  const extra=[ai,picked&&'Pointed: '+nameOf(picked), held&&'Holding: '+nameOf(held),
     near&&'CLOSE: '+near.name+' '+near.d.toFixed(1)+' m'].filter(Boolean);
   extra.forEach((t,i)=>{const Y=y+100+30*(rows.length+i);
     c.fillStyle=t[0]==='C'?'#ff6b5e':'#fff'; c.fillText(t,x+12,Y);});
@@ -136,8 +165,11 @@ $('xr').onclick=async()=>{
     new THREE.LineBasicMaterial({color:0x4fe3ff}));
   line.matrixAutoUpdate=false; line.visible=false; scene.add(line);
   // what box does a world ray cross on the panel?
-  const onPanel=(o,d)=>{ray.set(o,d); const h=ray.intersectObject(panel)[0];
-    return h?at(h.uv.x*v.videoWidth,(1-h.uv.y)*v.videoHeight):null;};
+  const pixel=(o,d)=>{ray.set(o,d); const h=ray.intersectObject(panel)[0];
+    return h?[h.uv.x*v.videoWidth,(1-h.uv.y)*v.videoHeight]:null;};
+  const onPanel=(o,d)=>{const p=pixel(o,d); return p?at(...p):null;};
+  // trigger (or pinch) asks the AI about what you are aiming at
+  session.addEventListener('select',()=>{if(aim)ask(...aim);});
   // bump: rays ahead, lower, left and right
   const hits=[];
   if(session.requestHitTestSource){
@@ -174,12 +206,13 @@ $('xr').onclick=async()=>{
     }
     if(on('hand')&&hand){const o=onPanel(eye,hand.clone().sub(eye).normalize());
       if(o&&o.class!=='person'){held=o; say(nameOf(o));}}
-    picked=null;
+    picked=null; aim=null;
     if(on('point')){
       // controller if present, else head pointing
       const m=pointer||head.matrixWorld;
       if(pointer){line.matrix.copy(pointer); line.matrixWorldNeedsUpdate=true; line.visible=true;}
-      picked=onPanel(V().setFromMatrixPosition(m),new THREE.Vector3(0,0,-1).transformDirection(m));
+      aim=pixel(V().setFromMatrixPosition(m),new THREE.Vector3(0,0,-1).transformDirection(m));
+      picked=aim?at(...aim):null;
       if(picked)say(nameOf(picked));
     }
     near=null;
